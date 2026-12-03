@@ -552,6 +552,28 @@ mod sync {
             Err(ErrorKind::NotADirectory)
         );
     }
+
+    #[test]
+    fn formatted_special_files_survive_writable_mount() {
+        use hadris_fs::{DeviceNumber, FileType};
+        let mut root = ApfsNode::directory();
+        root.add("fifo", ApfsNode::special(FileType::Fifo, None).unwrap())
+            .unwrap();
+        root.add(
+            "zero",
+            ApfsNode::special(FileType::CharDevice, Some(DeviceNumber::new(3, 3))).unwrap(),
+        )
+        .unwrap();
+        let mut dev = blank(4096);
+        format(&mut dev, &ApfsOptions::new().with_root(root)).unwrap();
+        let mut fs = ApfsFs::mount_writable(dev, MountOptions::new()).unwrap();
+        let fifo = fs.lookup(fs.root(), Name::new("fifo")).unwrap();
+        let zero = fs.lookup(fs.root(), Name::new("zero")).unwrap();
+        assert_eq!(fs.stat(fifo).unwrap().file_type(), FileType::Fifo);
+        let zstat = fs.stat(zero).unwrap();
+        assert_eq!(zstat.file_type(), FileType::CharDevice);
+        assert_eq!(zstat.device(), Some(DeviceNumber::new(3, 3)));
+    }
 }
 
 #[cfg(feature = "async")]

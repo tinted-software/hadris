@@ -453,6 +453,237 @@ mod sync {
                 .any(|w| w == b"renamed.txt\0")
         );
     }
+
+    #[test]
+    fn symlinks_can_be_created_read_renamed_and_unlinked() {
+        let mut fs = ApfsFs::mount_writable(device(fixture::image()), MountOptions::new()).unwrap();
+        let root = fs.root();
+        assert_eq!(
+            fs.symlink(root, Name::new("bad"), b"", &SetAttr::new())
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            fs.symlink(root, Name::new("bad"), b"a\0b", &SetAttr::new())
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidInput
+        );
+        let link = fs
+            .symlink(root, Name::new("shortcut"), b"existing", &SetAttr::new())
+            .unwrap();
+        let mut target = [0u8; 32];
+        assert_eq!(fs.readlink(link, &mut target).unwrap(), b"existing");
+        assert!(fs.stat(link).unwrap().file_type().is_symlink());
+        assert_eq!(fs.stat(link).unwrap().len(), 8);
+
+        fs.rename(
+            root,
+            Name::new("shortcut"),
+            root,
+            Name::new("moved_link"),
+            RenameMode::Replace,
+        )
+        .unwrap();
+        fs = reopen(fs);
+        let link = fs.lookup(root, Name::new("moved_link")).unwrap();
+        assert_eq!(fs.readlink(link, &mut target).unwrap(), b"existing");
+        assert_eq!(
+            fs.set_xattr(link, "com.apple.fs.symlink", b"hack")
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidInput
+        );
+        fs.forget(link, u64::MAX);
+        fs.unlink(root, Name::new("moved_link")).unwrap();
+        fs = reopen(fs);
+        assert_eq!(
+            fs.lookup(root, Name::new("moved_link")).unwrap_err().kind(),
+            ErrorKind::NotFound
+        );
+    }
+
+    #[test]
+    fn inline_and_stream_xattrs_roundtrip_and_reclaim_space() {
+        let mut fs = ApfsFs::mount_writable(device(fixture::image()), MountOptions::new()).unwrap();
+        let root = fs.root();
+        let file = fs
+            .create(root, Name::new("xattr_file"), &SetAttr::new())
+            .unwrap();
+
+        // Inline xattr
+        fs.set_xattr(file, "com.example.small", b"hello").unwrap();
+        let mut buf = [0u8; 32];
+        let n = fs
+            .read_xattr(file, "com.example.small", 0, &mut buf)
+            .unwrap();
+        assert_eq!(&buf[..n], b"hello");
+
+        // Stream-backed xattr (> 3804 bytes)
+        let large: Vec<u8> = (0..BLOCK * 4 + 123).map(|i| (i % 251) as u8).collect();
+        fs.set_xattr(file, "com.example.large", &large).unwrap();
+
+        fs = reopen(fs);
+        let file = fs.lookup(root, Name::new("xattr_file")).unwrap();
+        let mut listed = Vec::new();
+        fs.xattrs(file, |name, len| listed.push((name.to_owned(), len)))
+            .unwrap();
+        assert_eq!(
+            listed,
+            vec![
+                ("com.example.large".to_owned(), large.len() as u64),
+                ("com.example.small".to_owned(), 5),
+            ]
+        );
+        let mut large_back = vec![0u8; large.len()];
+        assert_eq!(
+            fs.read_xattr(file, "com.example.large", 0, &mut large_back)
+                .unwrap(),
+            large.len()
+        );
+        assert_eq!(large_back, large);
+
+        // Replace stream-backed xattr with inline value, then remove
+        fs.set_xattr(file, "com.example.large", b"shrunk").unwrap();
+        let n = fs
+            .read_xattr(file, "com.example.large", 0, &mut buf)
+            .unwrap();
+        assert_eq!(&buf[..n], b"shrunk");
+        fs.remove_xattr(file, "com.example.large").unwrap();
+        assert_eq!(
+            fs.read_xattr(file, "com.example.large", 0, &mut buf)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::NotFound
+        );
+
+        // Attach a stream-backed xattr and unlink the file to verify stream cleanup & reopen
+        fs.set_xattr(file, "com.example.stream2", &large).unwrap();
+        fs.forget(file, u64::MAX);
+        fs.unlink(root, Name::new("xattr_file")).unwrap();
+        fs = reopen(fs);
+        assert_eq!(
+            fs.lookup(root, Name::new("xattr_file")).unwrap_err().kind(),
+            ErrorKind::NotFound
+        );
+    }
+
+    #[test]
+    fn special_files_mknod_roundtrip_and_validate() {
+        use hadris_fs::{DeviceNumber, FileType};
+        let mut fs = ApfsFs::mount_writable(device(fixture::image()), MountOptions::new()).unwrap();
+        let root = fs.root();
+
+        let fifo = fs
+            .mknod(
+                root,
+                Name::new("pipe"),
+                FileType::Fifo,
+                None,
+                &SetAttr::new(),
+            )
+            .unwrap();
+        let sock = fs
+            .mknod(
+                root,
+                Name::new("sock"),
+                FileType::Socket,
+                None,
+                &SetAttr::new(),
+            )
+            .unwrap();
+        let chr = fs
+            .mknod(
+                root,
+                Name::new("null"),
+                FileType::CharDevice,
+                Some(DeviceNumber::new(3, 2)),
+                &SetAttr::new(),
+            )
+            .unwrap();
+        let blk = fs
+            .mknod(
+                root,
+                Name::new("disk0"),
+                FileType::BlockDevice,
+                Some(DeviceNumber::new(14, 5)),
+                &SetAttr::new(),
+            )
+            .unwrap();
+        assert_eq!(
+            fs.mknod(
+                root,
+                Name::new("bad_chr"),
+                FileType::CharDevice,
+                None,
+                &SetAttr::new()
+            )
+            .unwrap_err()
+            .kind(),
+            ErrorKind::InvalidInput
+        );
+
+        fs = reopen(fs);
+        assert_eq!(fs.stat(fifo).unwrap().file_type(), FileType::Fifo);
+        assert_eq!(fs.stat(sock).unwrap().file_type(), FileType::Socket);
+        let chr_stat = fs.stat(chr).unwrap();
+        assert_eq!(chr_stat.file_type(), FileType::CharDevice);
+        assert_eq!(chr_stat.device(), Some(DeviceNumber::new(3, 2)));
+        let blk_stat = fs.stat(blk).unwrap();
+        assert_eq!(blk_stat.file_type(), FileType::BlockDevice);
+        assert_eq!(blk_stat.device(), Some(DeviceNumber::new(14, 5)));
+
+        fs.unlink(root, Name::new("pipe")).unwrap();
+        fs.unlink(root, Name::new("sock")).unwrap();
+        fs.unlink(root, Name::new("null")).unwrap();
+        fs.unlink(root, Name::new("disk0")).unwrap();
+        let _ = reopen(fs);
+    }
+
+    #[test]
+    fn orphan_on_unlink_keeps_open_file_alive_until_last_close_and_recovers_after_crash() {
+        let mut fs = ApfsFs::mount_writable(device(fixture::image()), MountOptions::new()).unwrap();
+        fs.set_orphan_on_unlink(true);
+        let root = fs.root();
+        let file = fs
+            .create(root, Name::new("open_me"), &SetAttr::new())
+            .unwrap();
+        fs.open(file, OpenMode::Write).unwrap();
+        fs.open(file, OpenMode::Read).unwrap();
+        fs.write(file, 0, b"initial").unwrap();
+
+        // Unlink while open twice: directory entry disappears, handle stays usable with nlink == 0
+        fs.unlink(root, Name::new("open_me")).unwrap();
+        assert_eq!(
+            fs.lookup(root, Name::new("open_me")).unwrap_err().kind(),
+            ErrorKind::NotFound
+        );
+        assert_eq!(fs.stat(file).unwrap().nlink(), 0);
+        fs.write(file, 7, b"-appended").unwrap();
+        let mut buf = [0u8; 16];
+        assert_eq!(fs.read(file, 0, &mut buf).unwrap(), 16);
+        assert_eq!(&buf, b"initial-appended");
+
+        // First close keeps orphan alive; second close purges it from private-dir
+        fs.close(file).unwrap();
+        assert_eq!(fs.read(file, 0, &mut buf).unwrap(), 16);
+        fs.close(file).unwrap();
+        assert_eq!(fs.stat(file).unwrap_err().kind(), ErrorKind::NotFound);
+        fs.forget(file, u64::MAX);
+
+        // Simulate crash with an unclosed orphan in private-dir, then recover via purge_orphans()
+        let crashed = fs
+            .create(root, Name::new("crashed"), &SetAttr::new())
+            .unwrap();
+        fs.open(crashed, OpenMode::Write).unwrap();
+        fs.write(crashed, 0, &vec![0xaa; BLOCK * 4]).unwrap();
+        fs.unlink(root, Name::new("crashed")).unwrap();
+        // Reopen without closing `crashed`
+        fs = reopen(fs);
+        assert_eq!(fs.purge_orphans().unwrap(), 1);
+        assert_eq!(fs.purge_orphans().unwrap(), 0);
+    }
 }
 
 #[cfg(feature = "async")]
