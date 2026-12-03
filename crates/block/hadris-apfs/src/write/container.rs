@@ -595,7 +595,6 @@ impl<D: BlockDevice> Container<D> {
         if !zero(&vb[72..88])
             || !zero(&vb[96..116])
             || !zero(&vb[160..176])
-            || le_u64(&vb, 208)? != 0
             || !zero(&vb[964..1064])
             || le_u32(&vb, 116)? != 2
             || le_u32(&vb, 120)? != 0x4000_0002
@@ -727,7 +726,7 @@ impl<D: BlockDevice> Container<D> {
                 }
             }
         }
-        let (mut files, mut directories, mut symlinks) = (0u64, 0u64, 0u64);
+        let (mut files, mut directories, mut symlinks, mut others) = (0u64, 0u64, 0u64, 0u64);
         for e in &records.entries {
             if FileSystemKey::parse(&e.key)?.record_type == 3 {
                 let inode = InodeRecord::parse(&e.key, &e.value)?;
@@ -735,6 +734,7 @@ impl<D: BlockDevice> Container<D> {
                     0o100000 => files += 1,
                     0o040000 if inode.id > 3 => directories += 1,
                     0o120000 => symlinks += 1,
+                    0o010000 | 0o020000 | 0o060000 | 0o140000 => others += 1,
                     _ => {}
                 }
             }
@@ -756,6 +756,7 @@ impl<D: BlockDevice> Container<D> {
             files,
             directories,
             symlinks,
+            others,
             desc_start,
             desc_len,
             desc_next,
@@ -981,9 +982,93 @@ impl<D: BlockDevice> Container<D> {
                     .await?;
                 (None, staged.allocated, staged.freed)
             }
+            WriteOperation::SetXattr { node, name, value } => {
+                state.records.inode_index::<D::Error>(node)?;
+                write::xattr_name::<D::Error>(name)?;
+                if value.len() <= write::XATTR_MAX_EMBEDDED {
+                    let mut attr_val = Vec::with_capacity(4 + value.len());
+                    attr_val.extend_from_slice(
+                        &crate::types::filesystem::XATTR_DATA_EMBEDDED.to_le_bytes(),
+                    );
+                    attr_val.extend_from_slice(&(value.len() as u16).to_le_bytes());
+                    attr_val.extend_from_slice(value);
+                    let (freed, removed_ids) = state
+                        .records
+                        .set_xattr_record::<D::Error>(node, name, attr_val, None, now)?;
+                    for rem_id in removed_ids {
+                        let r_start = state.extents.partition_point(|e| e.id < rem_id);
+                        let r_end = r_start
+                            + state.extents[r_start..].partition_point(|e| e.id == rem_id);
+                        state.extents.drain(r_start..r_end);
+                    }
+                    (None, 0, freed)
+                } else {
+                    let stream_id = state.records.alloc_id::<D::Error>()?;
+                    let block_count = value.len().div_ceil(BLOCK);
+                    let mut stream_extents: Vec<FileExtentRecord> = Vec::new();
+                    for idx in 0..block_count {
+                        let phys = state.allocation.allocate().map_err(write_error)?;
+                        let start = idx * BLOCK;
+                        let end = (start + BLOCK).min(value.len());
+                        let mut buf = vec![0u8; BLOCK];
+                        buf[..end - start].copy_from_slice(&value[start..end]);
+                        writes.push((phys, buf));
+                        let logical = (idx * BLOCK) as u64;
+                        if let Some(last) = stream_extents.last_mut()
+                            && last.logical_address + last.length == logical
+                            && last.physical_block + last.length / BLOCK as u64 == phys
+                        {
+                            last.length += BLOCK as u64;
+                        } else {
+                            stream_extents.push(FileExtentRecord {
+                                id: stream_id,
+                                logical_address: logical,
+                                length: BLOCK as u64,
+                                flags: 0,
+                                physical_block: phys,
+                                cryptography_id: 0,
+                            });
+                        }
+                    }
+                    let alloc_bytes = (block_count * BLOCK) as u64;
+                    let mut attr_val = vec![0u8; 4 + 48];
+                    attr_val[0..2].copy_from_slice(
+                        &crate::types::filesystem::XATTR_DATA_STREAM.to_le_bytes(),
+                    );
+                    attr_val[2..4].copy_from_slice(&48u16.to_le_bytes());
+                    w64(&mut attr_val, 4, stream_id);
+                    w64(&mut attr_val, 12, value.len() as u64);
+                    w64(&mut attr_val, 20, alloc_bytes);
+                    w64(&mut attr_val, 36, value.len() as u64);
+                    let (freed, removed_ids) = state.records.set_xattr_record::<D::Error>(
+                        node,
+                        name,
+                        attr_val,
+                        Some((stream_id, &stream_extents)),
+                        now,
+                    )?;
+                    for rem_id in removed_ids {
+                        let r_start = state.extents.partition_point(|e| e.id < rem_id);
+                        let r_end = r_start
+                            + state.extents[r_start..].partition_point(|e| e.id == rem_id);
+                        state.extents.drain(r_start..r_end);
+                    }
+                    let at = state.extents.partition_point(|e| e.id < stream_id);
+                    state.extents.splice(at..at, stream_extents);
+                    (None, block_count as u64, freed)
+                }
+            }
             other => {
+                let is_purge = matches!(
+                    other,
+                    WriteOperation::PurgeOrphan { .. } | WriteOperation::PurgeAllOrphans { .. }
+                );
                 let outcome = state.records.metadata::<D::Error>(volume, now, other)?;
-                if let Some(rem_id) = outcome.removed {
+                if is_purge && outcome.created == Some(0) && outcome.removed_ids.is_empty() {
+                    self.write_state = Some(state);
+                    return Ok(Some(0));
+                }
+                for rem_id in outcome.removed_ids {
                     let r_start = state.extents.partition_point(|e| e.id < rem_id);
                     let r_end = r_start
                         + state.extents[r_start..].partition_point(|e| e.id == rem_id);
@@ -1000,6 +1085,10 @@ impl<D: BlockDevice> Container<D> {
                 state.symlinks = state
                     .symlinks
                     .checked_add_signed(outcome.delta_symlinks)
+                    .ok_or(crate::ApfsError::AddressOverflow)?;
+                state.others = state
+                    .others
+                    .checked_add_signed(outcome.delta_others)
                     .ok_or(crate::ApfsError::AddressOverflow)?;
                 (outcome.created, 0, outcome.freed_data)
             }
@@ -1084,6 +1173,7 @@ impl<D: BlockDevice> Container<D> {
         w64(&mut state.volume, 184, state.files);
         w64(&mut state.volume, 192, state.directories);
         w64(&mut state.volume, 200, state.symlinks);
+        w64(&mut state.volume, 208, state.others);
         w64(&mut state.volume, 224, total_alloced);
         w64(&mut state.volume, 232, total_freed);
         w64(&mut state.volume, 256, now);

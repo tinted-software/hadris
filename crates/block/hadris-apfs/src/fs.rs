@@ -106,6 +106,8 @@ struct Pins {
     opens: u64,
     #[cfg(feature = "write")]
     removed: bool,
+    #[cfg(feature = "write")]
+    orphaned: bool,
 }
 
 /// Node records read on demand and kept for the nodes in use.
@@ -301,6 +303,8 @@ pub struct ApfsFs<D> {
     #[cfg(feature = "write")]
     writable: bool,
     #[cfg(feature = "write")]
+    orphan_on_unlink: bool,
+    #[cfg(feature = "write")]
     clock: core::panic::AssertUnwindSafe<&'static dyn hadris_fs::Clock>,
 }
 
@@ -495,6 +499,8 @@ impl<D: BlockDevice> ApfsFs<D> {
             nodes: Nodes::new(options.node_limit()),
             #[cfg(feature = "write")]
             writable,
+            #[cfg(feature = "write")]
+            orphan_on_unlink: false,
             #[cfg(feature = "write")]
             clock: core::panic::AssertUnwindSafe(options.clock()),
         };
@@ -834,7 +840,23 @@ impl<D: BlockDevice> ApfsFs<D> {
             .with_modified(timestamp::<D::Error>(inode.modification_time_ns)?)
             .with_changed(timestamp::<D::Error>(inode.change_time_ns)?)
             .with_accessed(timestamp::<D::Error>(inode.access_time_ns)?)
-            .with_nlink(if kind.is_dir() { 1 } else { u64::try_from(inode.link_or_child_count).map_err(|_| ErrorKind::Corrupt)?.max(1) });
+            .with_nlink(if kind.is_dir() {
+                1
+            } else if inode.parent_id == 3 && inode.link_or_child_count == 0 {
+                0
+            } else {
+                u64::try_from(inode.link_or_child_count)
+                    .map_err(|_| ErrorKind::Corrupt)?
+                    .max(1)
+            });
+        if matches!(kind, FileType::CharDevice | FileType::BlockDevice) {
+            if let Some(rdev) = inode.device_id {
+                metadata = metadata.with_device(hadris_fs::DeviceNumber::new(
+                    (rdev >> 24) & 0xff,
+                    rdev & 0x00ff_ffff,
+                ));
+            }
+        }
         if kind.is_file() && inode.is_compressed() {
             let (header, _) = self.container.compression_attribute(&self.volume, inode.id).await?;
             metadata = metadata.with_len(header.size);
@@ -1115,11 +1137,30 @@ impl<D: BlockDevice> ApfsFs<D> {
     #[cfg_attr(feature = "tracing", tracing::instrument(target = "hadris::apfs", level = "trace", skip_all, fields(node = ?node)))]
     /// Releases one open reference to the inode.
     ///
+    /// If the inode was unlinked while open (orphanage enabled) and this
+    /// releases its last open handle, the orphan is purged from `private-dir`
+    /// and its blocks are reclaimed.
+    ///
     /// # Errors
     ///
-    /// Always succeeds without device I/O.
+    /// Propagates any error from purging an unlinked orphan on last close.
     pub async fn close(&mut self, node: NodeId) -> FsResult<(), D::Error> {
+        #[cfg(feature = "write")]
+        let purge = self
+            .nodes
+            .pins
+            .get(&node.get())
+            .is_some_and(|pins| pins.orphaned && pins.opens == 1);
         self.nodes.close(node.get());
+        #[cfg(feature = "write")]
+        if purge {
+            self.mutate(
+                crate::write::WriteOperation::PurgeOrphan { id: node.get() },
+                &[3, node.get()],
+            )
+            .await?;
+            self.removed(node.get());
+        }
         Ok(())
     }
 
@@ -1225,15 +1266,6 @@ impl<D: BlockDevice> ApfsFs<D> {
         name.to_str().map_err(|_| ErrorKind::InvalidInput)?;
         if name.as_bytes().len() > self.capabilities().max_name_bytes() {
             return Err(ErrorKind::NameTooLong.into());
-        }
-        Ok(())
-    }
-
-    fn check_removal(&self, inode: &InodeRecord) -> FsResult<(), D::Error> {
-        if inode.link_or_child_count <= 1
-            && self.nodes.pins.get(&inode.id).is_some_and(|pins| pins.opens != 0)
-        {
-            return Err(ErrorKind::Busy.into());
         }
         Ok(())
     }
@@ -1368,6 +1400,225 @@ impl<D: BlockDevice> ApfsFs<D> {
         self.create_node(dir, name, attrs, true).await
     }
 
+    fn is_open(&self, id: u64) -> bool {
+        self.nodes
+            .pins
+            .get(&id)
+            .is_some_and(|pins| pins.opens != 0)
+    }
+
+    /// Enables or disables POSIX/Darwin orphan-on-unlink semantics.
+    ///
+    /// When disabled (the default, matching [`FileSystem::unlink`]), unlinking
+    /// or replacing the last name of an open file returns [`ErrorKind::Busy`].
+    /// When enabled, the inode is moved into APFS's `private-dir` (`id = 3`)
+    /// with `nlink = 0` so open handles continue to work until the last
+    /// [`close`](Self::close) purges it and reclaims its blocks.
+    pub fn set_orphan_on_unlink(&mut self, enabled: bool) {
+        self.orphan_on_unlink = enabled;
+    }
+
+    /// Returns whether unlinking or replacing an open file moves it to `private-dir`.
+    pub const fn orphan_on_unlink(&self) -> bool {
+        self.orphan_on_unlink
+    }
+
+    /// Purges unlinked orphan inodes left in `private-dir` (for example after a
+    /// crash prior to [`close`](Self::close)), preserving any currently open
+    /// handles on this mount, and returns the number of orphans reclaimed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::ReadOnly`] on a read-only mount or any
+    /// transaction/device error.
+    pub async fn purge_orphans(&mut self) -> FsResult<usize, D::Error> {
+        self.require_writable()?;
+        let keep_open: BTreeSet<u64> = self
+            .nodes
+            .pins
+            .iter()
+            .filter_map(|(&id, pins)| (pins.opens != 0).then_some(id))
+            .collect();
+        let purged = self
+            .mutate(
+                crate::write::WriteOperation::PurgeAllOrphans {
+                    keep_open: &keep_open,
+                },
+                &[3],
+            )
+            .await?
+            .unwrap_or(0);
+        Ok(purged as usize)
+    }
+
+    /// Creates and pins a symbolic link pointing to `target`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::ReadOnly`] on a read-only mount,
+    /// [`ErrorKind::InvalidInput`] for an invalid name or target (empty, over
+    /// 1024 bytes, or containing NUL), [`ErrorKind::AlreadyExists`] if `name`
+    /// exists, [`ErrorKind::LimitExceeded`] when the node limit is reached, or
+    /// any transaction/device error.
+    pub async fn symlink(
+        &mut self,
+        dir: NodeId,
+        name: &Name,
+        target: &[u8],
+        attrs: &SetAttr,
+    ) -> FsResult<NodeId, D::Error> {
+        self.require_writable()?;
+        self.mutation_name(name)?;
+        if target.is_empty()
+            || target.len() > crate::write::MAX_SYMLINK_TARGET
+            || target.contains(&0)
+        {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        if self.find_entry(dir, name).await?.is_some() {
+            return Err(ErrorKind::AlreadyExists.into());
+        }
+        self.reserve_created_node()?;
+        let id = self
+            .mutate(
+                crate::write::WriteOperation::Symlink {
+                    parent: dir.get(),
+                    name: name.as_bytes(),
+                    target,
+                    attrs,
+                },
+                &[dir.get()],
+            )
+            .await?
+            .ok_or(ErrorKind::Corrupt)?;
+        let node = NodeId::new(id).ok_or(ErrorKind::Corrupt)?;
+        self.pin(node)?;
+        Ok(node)
+    }
+
+    /// Creates and pins a FIFO, socket, or character/block device node.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::ReadOnly`] on a read-only mount,
+    /// [`ErrorKind::InvalidInput`] for an unsupported file type, missing or
+    /// out-of-range device number, or invalid name,
+    /// [`ErrorKind::AlreadyExists`] if `name` exists,
+    /// [`ErrorKind::LimitExceeded`] when the node limit is reached, or any
+    /// transaction/device error.
+    pub async fn mknod(
+        &mut self,
+        dir: NodeId,
+        name: &Name,
+        kind: FileType,
+        device: Option<hadris_fs::DeviceNumber>,
+        attrs: &SetAttr,
+    ) -> FsResult<NodeId, D::Error> {
+        self.require_writable()?;
+        self.mutation_name(name)?;
+        let (mode_type, dt, rdev) = match kind {
+            FileType::Fifo => {
+                if device.is_some() {
+                    return Err(ErrorKind::InvalidInput.into());
+                }
+                (0o010000_u16, filesystem::DT_FIFO, None)
+            }
+            FileType::Socket => {
+                if device.is_some() {
+                    return Err(ErrorKind::InvalidInput.into());
+                }
+                (0o140000_u16, filesystem::DT_SOCK, None)
+            }
+            FileType::CharDevice | FileType::BlockDevice => {
+                let dev = device.ok_or(ErrorKind::InvalidInput)?;
+                if dev.major() > 0xff || dev.minor() > 0x00ff_ffff {
+                    return Err(ErrorKind::InvalidInput.into());
+                }
+                let raw = (dev.major() << 24) | dev.minor();
+                if kind == FileType::CharDevice {
+                    (0o020000_u16, filesystem::DT_CHR, Some(raw))
+                } else {
+                    (0o060000_u16, filesystem::DT_BLK, Some(raw))
+                }
+            }
+            _ => return Err(ErrorKind::InvalidInput.into()),
+        };
+        if self.find_entry(dir, name).await?.is_some() {
+            return Err(ErrorKind::AlreadyExists.into());
+        }
+        self.reserve_created_node()?;
+        let id = self
+            .mutate(
+                crate::write::WriteOperation::Mknod {
+                    parent: dir.get(),
+                    name: name.as_bytes(),
+                    mode_type,
+                    dt,
+                    rdev,
+                    attrs,
+                },
+                &[dir.get()],
+            )
+            .await?
+            .ok_or(ErrorKind::Corrupt)?;
+        let node = NodeId::new(id).ok_or(ErrorKind::Corrupt)?;
+        self.pin(node)?;
+        Ok(node)
+    }
+
+    /// Sets or replaces an extended attribute on `node`, using inline storage
+    /// for small values and a data stream for large values.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::ReadOnly`] on a read-only mount,
+    /// [`ErrorKind::InvalidInput`] for an invalid or reserved attribute name,
+    /// [`ErrorKind::NoSpace`] if stream allocation fails, or any
+    /// inode/transaction/device error.
+    pub async fn set_xattr(
+        &mut self,
+        node: NodeId,
+        name: &str,
+        value: &[u8],
+    ) -> FsResult<(), D::Error> {
+        self.require_writable()?;
+        crate::write::xattr_name::<D::Error>(name)?;
+        self.inode(node).await?;
+        self.mutate(
+            crate::write::WriteOperation::SetXattr {
+                node: node.get(),
+                name,
+                value,
+            },
+            &[node.get()],
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Removes an extended attribute from `node`, reclaiming any backing stream.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::ReadOnly`] on a read-only mount,
+    /// [`ErrorKind::InvalidInput`] for an invalid or reserved attribute name,
+    /// [`ErrorKind::NotFound`] if the attribute does not exist, or any
+    /// inode/transaction/device error.
+    pub async fn remove_xattr(&mut self, node: NodeId, name: &str) -> FsResult<(), D::Error> {
+        self.require_writable()?;
+        crate::write::xattr_name::<D::Error>(name)?;
+        self.inode(node).await?;
+        self.mutate(
+            crate::write::WriteOperation::RemoveXattr {
+                node: node.get(),
+                name,
+            },
+            &[node.get()],
+        )
+        .await?;
+        Ok(())
+    }
+
     async fn remove_node(&mut self, dir: NodeId, name: &Name, directory: bool) -> FsResult<(), D::Error> {
         self.require_writable()?;
         self.mutation_name(name)?;
@@ -1385,24 +1636,54 @@ impl<D: BlockDevice> ApfsFs<D> {
         } else if kind.is_dir() {
             return Err(ErrorKind::IsADirectory.into());
         }
-        self.check_removal(&inode)?;
-        self.mutate(crate::write::WriteOperation::Remove {
-            parent: dir.get(), name: name.as_bytes(), directory,
-        }, &[dir.get(), id]).await?;
-        if directory || inode.link_or_child_count <= 1 {
-            self.removed(id);
+        let open_last_link = !directory && inode.link_or_child_count <= 1 && self.is_open(id);
+        let orphan = if open_last_link {
+            if !self.orphan_on_unlink {
+                return Err(ErrorKind::Busy.into());
+            }
+            true
+        } else {
+            false
+        };
+        if orphan {
+            self.mutate(
+                crate::write::WriteOperation::Remove {
+                    parent: dir.get(),
+                    name: name.as_bytes(),
+                    directory: false,
+                    orphan: true,
+                },
+                &[dir.get(), 3, id],
+            )
+            .await?;
+            self.nodes.pin(id).orphaned = true;
+        } else {
+            self.mutate(
+                crate::write::WriteOperation::Remove {
+                    parent: dir.get(),
+                    name: name.as_bytes(),
+                    directory,
+                    orphan: false,
+                },
+                &[dir.get(), id],
+            )
+            .await?;
+            if directory || inode.link_or_child_count <= 1 {
+                self.removed(id);
+            }
         }
         Ok(())
     }
 
-    /// Removes a non-directory entry, refusing the last name of an open file.
+    /// Removes a non-directory entry, refusing the last name of an open file
+    /// unless [`set_orphan_on_unlink`](Self::set_orphan_on_unlink) is enabled.
     ///
     /// # Errors
     ///
     /// Returns [`ErrorKind::ReadOnly`] on a read-only mount,
     /// [`ErrorKind::NotFound`] if `name` is missing,
     /// [`ErrorKind::IsADirectory`] for a directory, [`ErrorKind::Busy`] for an
-    /// open file, or any transaction/device error.
+    /// open file when orphanage is disabled, or any transaction/device error.
     pub async fn unlink(&mut self, dir: NodeId, name: &Name) -> FsResult<(), D::Error> {
         self.remove_node(dir, name, false).await
     }
@@ -1452,6 +1733,7 @@ impl<D: BlockDevice> ApfsFs<D> {
         let source_is_dir = file_type::<D::Error>(&inode)?.is_dir();
         let target = self.find_entry(to_dir, to).await?;
         let mut removed = None;
+        let mut orphaned = None;
         if let Some((target, _)) = target {
             if !replace {
                 return Err(ErrorKind::AlreadyExists.into());
@@ -1468,8 +1750,12 @@ impl<D: BlockDevice> ApfsFs<D> {
                 if target_is_dir && !self.directory_entries(target).await?.is_empty() {
                     return Err(ErrorKind::DirectoryNotEmpty.into());
                 }
-                self.check_removal(&target_inode)?;
-                if target_is_dir || target_inode.link_or_child_count <= 1 {
+                if !target_is_dir && target_inode.link_or_child_count <= 1 && self.is_open(target) {
+                    if !self.orphan_on_unlink {
+                        return Err(ErrorKind::Busy.into());
+                    }
+                    orphaned = Some(target);
+                } else if target_is_dir || target_inode.link_or_child_count <= 1 {
                     removed = Some(target);
                 }
             } else if from_dir != to_dir || from.as_bytes() == to.as_bytes() {
@@ -1494,17 +1780,47 @@ impl<D: BlockDevice> ApfsFs<D> {
                 ancestor = NodeId::new(parent).ok_or(ErrorKind::Corrupt)?;
             }
         }
-        if let Some(target) = removed {
-            self.mutate(crate::write::WriteOperation::Rename {
-                from_parent: from_dir.get(), from: from.as_bytes(),
-                to_parent: to_dir.get(), to: to.as_bytes(), replace,
-            }, &[from_dir.get(), to_dir.get(), source, target]).await?;
+        if let Some(target) = orphaned {
+            self.mutate(
+                crate::write::WriteOperation::Rename {
+                    from_parent: from_dir.get(),
+                    from: from.as_bytes(),
+                    to_parent: to_dir.get(),
+                    to: to.as_bytes(),
+                    replace,
+                    orphan_target: true,
+                },
+                &[from_dir.get(), to_dir.get(), 3, source, target],
+            )
+            .await?;
+            self.nodes.pin(target).orphaned = true;
+        } else if let Some(target) = removed {
+            self.mutate(
+                crate::write::WriteOperation::Rename {
+                    from_parent: from_dir.get(),
+                    from: from.as_bytes(),
+                    to_parent: to_dir.get(),
+                    to: to.as_bytes(),
+                    replace,
+                    orphan_target: false,
+                },
+                &[from_dir.get(), to_dir.get(), source, target],
+            )
+            .await?;
             self.removed(target);
         } else {
-            self.mutate(crate::write::WriteOperation::Rename {
-                from_parent: from_dir.get(), from: from.as_bytes(),
-                to_parent: to_dir.get(), to: to.as_bytes(), replace,
-            }, &[from_dir.get(), to_dir.get(), source]).await?;
+            self.mutate(
+                crate::write::WriteOperation::Rename {
+                    from_parent: from_dir.get(),
+                    from: from.as_bytes(),
+                    to_parent: to_dir.get(),
+                    to: to.as_bytes(),
+                    replace,
+                    orphan_target: false,
+                },
+                &[from_dir.get(), to_dir.get(), source],
+            )
+            .await?;
         }
         Ok(())
     }

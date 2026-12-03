@@ -1,10 +1,14 @@
 use crate::types::filesystem::{
-    DirectoryEntryRecord, FS_TYPE_DIRECTORY_RECORD, FS_TYPE_FILE_EXTENT, FS_TYPE_INODE,
+    DT_BLK, DT_CHR, DT_DIR, DT_FIFO, DT_LNK, DT_REG, DT_SOCK, DirectoryEntryRecord,
+    FS_TYPE_DIRECTORY_RECORD, FS_TYPE_FILE_EXTENT, FS_TYPE_INODE, FS_TYPE_XATTR,
+    SYMLINK_XATTR_NAME, XATTR_DATA_EMBEDDED,
 };
-use crate::types::{FileExtentRecord, FileSystemKey, InodeRecord, OwnedEntry, VolumeSuperblock};
+use crate::types::{
+    FileExtentRecord, FileSystemKey, InodeRecord, OwnedEntry, VolumeSuperblock, XattrRecord,
+};
 use alloc::{
     collections::{BTreeMap, BTreeSet},
-    vec,
+    format, vec,
     vec::Vec,
 };
 use core::cmp::Ordering;
@@ -15,6 +19,10 @@ pub(crate) mod mkfs;
 pub(crate) mod tree;
 pub(crate) const BLOCK: usize = 4096;
 pub(crate) type BlockRange = (u64, u64);
+pub(crate) const XATTR_MAX_EMBEDDED: usize = 3804;
+pub(crate) const MAX_XATTR_NAME: usize = 127;
+pub(crate) const MAX_SYMLINK_TARGET: usize = 1024;
+const PRIVATE_DIR_ID: u64 = 3;
 
 pub(crate) enum WriteOperation<'a> {
     Write {
@@ -32,10 +40,25 @@ pub(crate) enum WriteOperation<'a> {
         directory: bool,
         attrs: &'a SetAttr,
     },
+    Symlink {
+        parent: u64,
+        name: &'a [u8],
+        target: &'a [u8],
+        attrs: &'a SetAttr,
+    },
+    Mknod {
+        parent: u64,
+        name: &'a [u8],
+        mode_type: u16,
+        dt: u16,
+        rdev: Option<u32>,
+        attrs: &'a SetAttr,
+    },
     Remove {
         parent: u64,
         name: &'a [u8],
         directory: bool,
+        orphan: bool,
     },
     Rename {
         from_parent: u64,
@@ -43,10 +66,26 @@ pub(crate) enum WriteOperation<'a> {
         to_parent: u64,
         to: &'a [u8],
         replace: bool,
+        orphan_target: bool,
     },
     SetAttr {
         node: u64,
         attrs: &'a SetAttr,
+    },
+    SetXattr {
+        node: u64,
+        name: &'a str,
+        value: &'a [u8],
+    },
+    RemoveXattr {
+        node: u64,
+        name: &'a str,
+    },
+    PurgeOrphan {
+        id: u64,
+    },
+    PurgeAllOrphans {
+        keep_open: &'a BTreeSet<u64>,
     },
 }
 
@@ -143,6 +182,35 @@ fn name_hash(text: &str) -> u32 {
     }
     !digest.finalize() & 0x3f_ffff
 }
+pub(crate) fn xattr_key(id: u64, name: &str) -> Vec<u8> {
+    let mut k = key(id, FS_TYPE_XATTR);
+    k.extend_from_slice(&(name.len() as u16 + 1).to_le_bytes());
+    k.extend_from_slice(name.as_bytes());
+    k.push(0);
+    k
+}
+pub(crate) fn xattr_name<E>(name: &str) -> FsResult<&str, E> {
+    if name.is_empty()
+        || name.len() > MAX_XATTR_NAME
+        || name.contains('\0')
+        || name == SYMLINK_XATTR_NAME
+    {
+        return Err(ErrorKind::InvalidInput.into());
+    }
+    Ok(name)
+}
+pub(crate) fn dt_for_mode(mode: u16) -> Option<u16> {
+    match mode & 0o170000 {
+        0o010000 => Some(DT_FIFO),
+        0o020000 => Some(DT_CHR),
+        0o040000 => Some(DT_DIR),
+        0o060000 => Some(DT_BLK),
+        0o100000 => Some(DT_REG),
+        0o120000 => Some(DT_LNK),
+        0o140000 => Some(DT_SOCK),
+        _ => None,
+    }
+}
 pub(crate) fn drec_key(parent: u64, text: &str, hashed: bool) -> Vec<u8> {
     let mut k = key(parent, 9);
     if hashed {
@@ -191,21 +259,23 @@ fn key_id_type(k: &[u8]) -> (u64, u8) {
 }
 
 struct RemovedEntry {
-    id: u64,
+    removed_ids: Vec<u64>,
     freed: Vec<BlockRange>,
     delta_files: i64,
     delta_dirs: i64,
     delta_symlinks: i64,
+    delta_others: i64,
 }
 
 #[derive(Debug)]
 pub(crate) struct MetadataOutcome {
     pub created: Option<u64>,
-    pub removed: Option<u64>,
+    pub removed_ids: Vec<u64>,
     pub freed_data: Vec<(u64, u64)>,
     pub delta_files: i64,
     pub delta_dirs: i64,
     pub delta_symlinks: i64,
+    pub delta_others: i64,
 }
 
 #[derive(Debug)]
@@ -227,7 +297,8 @@ impl Records {
         let mut names: BTreeMap<(u64, u32), Vec<&str>> = BTreeMap::new();
         let mut children: BTreeMap<u64, usize> = BTreeMap::new();
         let mut plain_names = BTreeSet::new();
-        let mut xattrs = BTreeSet::new();
+        let mut symlink_xattrs = BTreeSet::new();
+        let mut xattr_streams: BTreeMap<u64, u64> = BTreeMap::new();
         for e in &self.entries {
             let k = FileSystemKey::parse(&e.key)?;
             match k.record_type {
@@ -236,12 +307,16 @@ impl Records {
                     if i.uncompressed_size != 0 {
                         return Err(unsupported("APFS write compressed size"));
                     }
+                    let mode_ty = i.mode & 0o170000;
+                    let valid_nlink = mode_ty == 0o040000
+                        || i.link_or_child_count == 1
+                        || (i.parent_id == PRIVATE_DIR_ID && i.link_or_child_count == 0);
                     if e.key.len() != 8
                         || i.private_id != i.id
-                        || (i.mode & 0o170000 == 0o100000 && i.is_compressed())
-                        || !matches!(i.mode & 0o170000, 0o040000 | 0o100000 | 0o120000)
-                        || (i.mode & 0o170000 != 0o040000 && i.link_or_child_count != 1)
-                        || raw64(&e.value, 48) & !u64::from(i.id == 3) != 0
+                        || (mode_ty == 0o100000 && i.is_compressed())
+                        || dt_for_mode(i.mode).is_none()
+                        || !valid_nlink
+                        || raw64(&e.value, 48) & !u64::from(i.id == PRIVATE_DIR_ID) != 0
                     {
                         return Err(unsupported(
                             "APFS write inode flags, clones, links or file type",
@@ -252,15 +327,23 @@ impl Records {
                         return Err(ErrorKind::Corrupt.into());
                     }
                 }
-                4 => {
-                    let x = crate::types::XattrRecord::parse(&e.key, &e.value)?;
-                    if x.name != crate::types::filesystem::SYMLINK_XATTR_NAME
-                        || x.flags != crate::types::filesystem::XATTR_DATA_EMBEDDED
-                    {
-                        return Err(unsupported("APFS write extended attributes"));
-                    }
-                    if !xattrs.insert(k.id) {
+                FS_TYPE_XATTR => {
+                    let x = XattrRecord::parse(&e.key, &e.value)?;
+                    if x.name.is_empty() || x.name.len() > MAX_XATTR_NAME || x.name.contains('\0') {
                         return Err(ErrorKind::Corrupt.into());
+                    }
+                    if x.name == SYMLINK_XATTR_NAME {
+                        if x.flags != XATTR_DATA_EMBEDDED || !symlink_xattrs.insert(k.id) {
+                            return Err(ErrorKind::Corrupt.into());
+                        }
+                    } else if let Some(stream) = x.stream {
+                        if stream.id >= self.next_id
+                            || xattr_streams.insert(stream.id, stream.size).is_some()
+                        {
+                            return Err(ErrorKind::Corrupt.into());
+                        }
+                    } else if x.flags != XATTR_DATA_EMBEDDED {
+                        return Err(unsupported("APFS write extended attribute flags"));
                     }
                 }
                 6 => {
@@ -338,12 +421,12 @@ impl Records {
             || inodes
                 .get(&3)
                 .is_some_and(|i| i.mode & 0o170000 != 0o040000 || i.parent_id != 1)
-            || xattrs
+            || symlink_xattrs
                 .iter()
                 .any(|id| inodes.get(id).is_none_or(|i| i.mode & 0o170000 != 0o120000))
             || inodes
                 .values()
-                .any(|i| i.mode & 0o170000 == 0o120000 && !xattrs.contains(&i.id))
+                .any(|i| i.mode & 0o170000 == 0o120000 && !symlink_xattrs.contains(&i.id))
         {
             return Err(ErrorKind::Corrupt.into());
         }
@@ -364,12 +447,7 @@ impl Records {
                     && inodes
                         .get(&parent)
                         .is_none_or(|i| i.mode & 0o170000 != 0o040000))
-                || flags & 0xf
-                    != match child.mode & 0o170000 {
-                        0o040000 => 4,
-                        0o100000 => 8,
-                        _ => 10,
-                    }
+                || Some(flags & 0xf) != dt_for_mode(child.mode)
             {
                 return Err(unsupported("APFS hard links or inconsistent directories"));
             }
@@ -424,8 +502,38 @@ impl Records {
                 return Err(unsupported("APFS nonregular file streams"));
             }
         }
-        if extents.iter().any(|x| !inodes.contains_key(&x.id))
-            || streams.iter().any(|id| !inodes.contains_key(id))
+        for (&stream_id, &stream_size) in &xattr_streams {
+            if inodes.contains_key(&stream_id) || !streams.contains(&stream_id) {
+                return Err(ErrorKind::Corrupt.into());
+            }
+            let first = extents.partition_point(|e| e.id < stream_id);
+            let end = extents.partition_point(|e| e.id <= stream_id);
+            let owned = &extents[first..end];
+            let rounded = stream_size
+                .checked_add(BLOCK as u64 - 1)
+                .map(|s| s / BLOCK as u64 * BLOCK as u64)
+                .ok_or(crate::ApfsError::AddressOverflow)?;
+            let mut prev_end = 0u64;
+            for x in owned {
+                if x.logical_address < prev_end {
+                    return Err(ErrorKind::Corrupt.into());
+                }
+                prev_end = x
+                    .logical_address
+                    .checked_add(x.length)
+                    .ok_or(crate::ApfsError::AddressOverflow)?;
+                physical.push((x.physical_block, x.physical_block + x.length / BLOCK as u64));
+            }
+            if prev_end > rounded {
+                return Err(unsupported("APFS extended attribute stream layout"));
+            }
+        }
+        if extents
+            .iter()
+            .any(|x| !inodes.contains_key(&x.id) && !xattr_streams.contains_key(&x.id))
+            || streams
+                .iter()
+                .any(|id| !inodes.contains_key(id) && !xattr_streams.contains_key(id))
         {
             return Err(ErrorKind::Corrupt.into());
         }
@@ -542,24 +650,111 @@ impl Records {
         w64(&mut self.entries[idx].value, 32, now);
         Ok(())
     }
-    fn remove_object_records<E>(&mut self, id: u64) -> FsResult<Vec<(u64, u64)>, E> {
+    fn remove_object_records<E>(&mut self, id: u64) -> FsResult<(Vec<BlockRange>, Vec<u64>), E> {
         let range = self.object_range(id);
         let mut freed = Vec::new();
+        let mut xattr_stream_ids = Vec::new();
         for e in &self.entries[range.clone()] {
-            if FileSystemKey::parse(&e.key)?.record_type == FS_TYPE_FILE_EXTENT {
-                let x = FileExtentRecord::parse(&e.key, &e.value)?;
-                freed.push((x.physical_block, x.length / BLOCK as u64));
+            match FileSystemKey::parse(&e.key)?.record_type {
+                FS_TYPE_FILE_EXTENT => {
+                    let x = FileExtentRecord::parse(&e.key, &e.value)?;
+                    freed.push((x.physical_block, x.length / BLOCK as u64));
+                }
+                FS_TYPE_XATTR => {
+                    let x = XattrRecord::parse(&e.key, &e.value)?;
+                    if let Some(stream) = x.stream {
+                        xattr_stream_ids.push(stream.id);
+                    }
+                }
+                _ => {}
             }
         }
         self.entries.drain(range);
-        Ok(freed)
+        let mut removed_ids = vec![id];
+        for stream_id in xattr_stream_ids {
+            let srange = self.object_range(stream_id);
+            for e in &self.entries[srange.clone()] {
+                if FileSystemKey::parse(&e.key)?.record_type == FS_TYPE_FILE_EXTENT {
+                    let x = FileExtentRecord::parse(&e.key, &e.value)?;
+                    freed.push((x.physical_block, x.length / BLOCK as u64));
+                }
+            }
+            self.entries.drain(srange);
+            removed_ids.push(stream_id);
+        }
+        Ok((freed, removed_ids))
+    }
+    fn ensure_private_dir<E>(&mut self, now: u64) -> FsResult<(), E> {
+        if self.inode_index::<E>(PRIVATE_DIR_ID).is_ok() {
+            return Ok(());
+        }
+        let mut val = vec![0; 92];
+        w64(&mut val, 0, 1);
+        w64(&mut val, 8, PRIVATE_DIR_ID);
+        w64(&mut val, 16, now);
+        w64(&mut val, 24, now);
+        w64(&mut val, 32, now);
+        w64(&mut val, 40, now);
+        w64(&mut val, 48, 1);
+        w32(&mut val, 56, 0);
+        w16(&mut val, 80, 0o040755);
+        set_xfield(&mut val, 4, 2, Some(b"private-dir\0".to_vec()))?;
+        self.insert_sorted(entry(key(PRIVATE_DIR_ID, FS_TYPE_INODE), val));
+        let mut d = vec![0; 18];
+        w64(&mut d, 0, PRIVATE_DIR_ID);
+        w64(&mut d, 8, now);
+        w16(&mut d, 16, DT_DIR);
+        self.insert_sorted(entry(drec_key(1, "private-dir", self.hashed), d));
+        Ok(())
+    }
+    fn orphan_at<E>(&mut self, idx: usize, now: u64) -> FsResult<u64, E> {
+        let id = raw64(&self.entries[idx].value, 0);
+        let parent = FileSystemKey::parse(&self.entries[idx].key)?.id;
+        let i = self.inode::<E>(id)?;
+        if id <= PRIVATE_DIR_ID {
+            return Err(ErrorKind::Busy.into());
+        }
+        if i.mode & 0o170000 == 0o040000 {
+            return Err(ErrorKind::IsADirectory.into());
+        }
+        let dt = dt_for_mode(i.mode).ok_or(ErrorKind::Corrupt)?;
+        self.entries.remove(idx);
+        self.count::<E>(parent, -1, now)?;
+        self.ensure_private_dir::<E>(now)?;
+        let orphan_name = format!("{id:x}");
+        let mut d = vec![0; 18];
+        w64(&mut d, 0, id);
+        w64(&mut d, 8, now);
+        w16(&mut d, 16, dt);
+        self.insert_sorted(entry(
+            drec_key(PRIVATE_DIR_ID, &orphan_name, self.hashed),
+            d,
+        ));
+        self.count::<E>(PRIVATE_DIR_ID, 1, now)?;
+        let inode_idx = self.inode_index::<E>(id)?;
+        w64(&mut self.entries[inode_idx].value, 0, PRIVATE_DIR_ID);
+        w32(&mut self.entries[inode_idx].value, 56, 0);
+        w64(&mut self.entries[inode_idx].value, 32, now);
+        let mut name_bytes = orphan_name.into_bytes();
+        name_bytes.push(0);
+        set_xfield(&mut self.entries[inode_idx].value, 4, 2, Some(name_bytes))?;
+        Ok(id)
+    }
+    fn mode_deltas(mode: u16, sign: i64) -> (i64, i64, i64, i64) {
+        match mode & 0o170000 {
+            0o100000 => (sign, 0, 0, 0),
+            0o040000 => (0, sign, 0, 0),
+            0o120000 => (0, 0, sign, 0),
+            0o010000 | 0o020000 | 0o060000 | 0o140000 => (0, 0, 0, sign),
+            _ => (0, 0, 0, 0),
+        }
     }
     fn remove_at<E>(&mut self, idx: usize, directory: bool, now: u64) -> FsResult<RemovedEntry, E> {
         let id = raw64(&self.entries[idx].value, 0);
         let parent = FileSystemKey::parse(&self.entries[idx].key)?.id;
         let i = self.inode::<E>(id)?;
         let isdir = i.mode & 0o170000 == 0o040000;
-        if id <= 3 {
+        if id <= PRIVATE_DIR_ID {
             return Err(ErrorKind::Busy.into());
         }
         if isdir != directory {
@@ -574,21 +769,99 @@ impl Records {
             return Err(ErrorKind::DirectoryNotEmpty.into());
         }
         self.entries.remove(idx);
-        let freed = self.remove_object_records::<E>(id)?;
+        let (freed, removed_ids) = self.remove_object_records::<E>(id)?;
         self.count::<E>(parent, -1, now)?;
-        let (delta_files, delta_dirs, delta_symlinks) = match i.mode & 0o170000 {
-            0o100000 => (-1, 0, 0),
-            0o040000 => (0, -1, 0),
-            0o120000 => (0, 0, -1),
-            _ => (0, 0, 0),
-        };
+        let (delta_files, delta_dirs, delta_symlinks, delta_others) = Self::mode_deltas(i.mode, -1);
         Ok(RemovedEntry {
-            id,
+            removed_ids,
             freed,
             delta_files,
             delta_dirs,
             delta_symlinks,
+            delta_others,
         })
+    }
+    pub fn find_xattr_index(&self, id: u64, name: &str) -> Option<usize> {
+        let target = xattr_key(id, name);
+        let hashed = self.hashed;
+        self.entries
+            .binary_search_by(|e| fs_cmp(&e.key, &target, hashed))
+            .ok()
+    }
+    pub fn remove_xattr_record<E>(
+        &mut self,
+        id: u64,
+        name: &str,
+        now: u64,
+    ) -> FsResult<(Vec<BlockRange>, Vec<u64>), E> {
+        self.inode_index::<E>(id)?;
+        xattr_name::<E>(name)?;
+        let idx = self
+            .find_xattr_index(id, name)
+            .ok_or_else(|| Error::from(ErrorKind::NotFound))?;
+        let removed_entry = self.entries.remove(idx);
+        let attr = XattrRecord::parse(&removed_entry.key, &removed_entry.value)?;
+        let mut freed = Vec::new();
+        let mut removed_ids = Vec::new();
+        if let Some(stream) = attr.stream {
+            let (s_freed, s_ids) = self.remove_object_records::<E>(stream.id)?;
+            freed = s_freed;
+            removed_ids = s_ids;
+        }
+        let inode_idx = self.inode_index::<E>(id)?;
+        w64(&mut self.entries[inode_idx].value, 32, now);
+        Ok((freed, removed_ids))
+    }
+    pub fn set_xattr_record<E>(
+        &mut self,
+        id: u64,
+        name: &str,
+        value: Vec<u8>,
+        stream_extents: Option<(u64, &[FileExtentRecord])>,
+        now: u64,
+    ) -> FsResult<(Vec<BlockRange>, Vec<u64>), E> {
+        self.inode_index::<E>(id)?;
+        xattr_name::<E>(name)?;
+        let mut freed = Vec::new();
+        let mut removed_ids = Vec::new();
+        if let Some(old_idx) = self.find_xattr_index(id, name) {
+            let old_entry = self.entries.remove(old_idx);
+            let old_attr = XattrRecord::parse(&old_entry.key, &old_entry.value)?;
+            if let Some(stream) = old_attr.stream {
+                let (s_freed, s_ids) = self.remove_object_records::<E>(stream.id)?;
+                freed = s_freed;
+                removed_ids = s_ids;
+            }
+        }
+        self.insert_sorted(entry(xattr_key(id, name), value));
+        if let Some((stream_id, extents)) = stream_extents {
+            self.insert_sorted(entry(key(stream_id, 6), 1u32.to_le_bytes().to_vec()));
+            let at = self
+                .entries
+                .partition_point(|e| key_id_type(&e.key) < (stream_id, FS_TYPE_FILE_EXTENT));
+            self.entries.splice(
+                at..at,
+                extents.iter().map(|e| {
+                    let mut k = key(stream_id, FS_TYPE_FILE_EXTENT);
+                    k.extend_from_slice(&e.logical_address.to_le_bytes());
+                    let mut val = vec![0; 24];
+                    w64(&mut val, 0, e.length);
+                    w64(&mut val, 8, e.physical_block);
+                    entry(k, val)
+                }),
+            );
+        }
+        let inode_idx = self.inode_index::<E>(id)?;
+        w64(&mut self.entries[inode_idx].value, 32, now);
+        Ok((freed, removed_ids))
+    }
+    pub fn alloc_id<E>(&mut self) -> FsResult<u64, E> {
+        let id = self.next_id;
+        self.next_id = id
+            .checked_add(1)
+            .filter(|id| *id < 1 << 60)
+            .ok_or_else(|| Error::from(ErrorKind::LimitExceeded))?;
+        Ok(id)
     }
     pub fn metadata<E>(
         &mut self,
@@ -608,11 +881,7 @@ impl Records {
                 if self.find::<E>(v, parent, n.as_bytes())?.is_some() {
                     return Err(ErrorKind::AlreadyExists.into());
                 }
-                let id = self.next_id;
-                self.next_id = id
-                    .checked_add(1)
-                    .filter(|id| *id < 1 << 60)
-                    .ok_or_else(|| Error::from(ErrorKind::LimitExceeded))?;
+                let id = self.alloc_id::<E>()?;
                 let mut val = vec![0; 92];
                 w64(&mut val, 0, parent);
                 w64(&mut val, 8, id);
@@ -630,35 +899,148 @@ impl Records {
                 let mut d = vec![0; 18];
                 w64(&mut d, 0, id);
                 w64(&mut d, 8, now);
-                w16(&mut d, 16, if directory { 4 } else { 8 });
+                w16(&mut d, 16, if directory { DT_DIR } else { DT_REG });
                 self.insert_sorted(entry(drec_key(parent, n, self.hashed), d));
                 self.count::<E>(parent, 1, now)?;
                 Ok(MetadataOutcome {
                     created: Some(id),
-                    removed: None,
+                    removed_ids: Vec::new(),
                     freed_data: Vec::new(),
                     delta_files: i64::from(!directory),
                     delta_dirs: i64::from(directory),
                     delta_symlinks: 0,
+                    delta_others: 0,
+                })
+            }
+            WriteOperation::Symlink {
+                parent,
+                name: n,
+                target,
+                attrs: a,
+            } => {
+                self.directory::<E>(parent)?;
+                let n = name::<E>(n)?;
+                if target.is_empty() || target.len() > MAX_SYMLINK_TARGET || target.contains(&0) {
+                    return Err(ErrorKind::InvalidInput.into());
+                }
+                if self.find::<E>(v, parent, n.as_bytes())?.is_some() {
+                    return Err(ErrorKind::AlreadyExists.into());
+                }
+                let id = self.alloc_id::<E>()?;
+                let mut val = vec![0; 92];
+                w64(&mut val, 0, parent);
+                w64(&mut val, 8, id);
+                w64(&mut val, 16, now);
+                w64(&mut val, 24, now);
+                w64(&mut val, 32, now);
+                w64(&mut val, 40, now);
+                w32(&mut val, 56, 1);
+                w16(&mut val, 80, 0o120755);
+                attrs::<E>(&mut val, a)?;
+                let mut name_bytes = n.as_bytes().to_vec();
+                name_bytes.push(0);
+                set_xfield(&mut val, 4, 2, Some(name_bytes))?;
+                self.insert_sorted(entry(key(id, FS_TYPE_INODE), val));
+                let mut attr_val = Vec::with_capacity(4 + target.len() + 1);
+                attr_val.extend_from_slice(&XATTR_DATA_EMBEDDED.to_le_bytes());
+                attr_val.extend_from_slice(&(target.len() as u16 + 1).to_le_bytes());
+                attr_val.extend_from_slice(target);
+                attr_val.push(0);
+                self.insert_sorted(entry(xattr_key(id, SYMLINK_XATTR_NAME), attr_val));
+                let mut d = vec![0; 18];
+                w64(&mut d, 0, id);
+                w64(&mut d, 8, now);
+                w16(&mut d, 16, DT_LNK);
+                self.insert_sorted(entry(drec_key(parent, n, self.hashed), d));
+                self.count::<E>(parent, 1, now)?;
+                Ok(MetadataOutcome {
+                    created: Some(id),
+                    removed_ids: Vec::new(),
+                    freed_data: Vec::new(),
+                    delta_files: 0,
+                    delta_dirs: 0,
+                    delta_symlinks: 1,
+                    delta_others: 0,
+                })
+            }
+            WriteOperation::Mknod {
+                parent,
+                name: n,
+                mode_type,
+                dt,
+                rdev,
+                attrs: a,
+            } => {
+                self.directory::<E>(parent)?;
+                let n = name::<E>(n)?;
+                if self.find::<E>(v, parent, n.as_bytes())?.is_some() {
+                    return Err(ErrorKind::AlreadyExists.into());
+                }
+                let id = self.alloc_id::<E>()?;
+                let mut val = vec![0; 92];
+                w64(&mut val, 0, parent);
+                w64(&mut val, 8, id);
+                w64(&mut val, 16, now);
+                w64(&mut val, 24, now);
+                w64(&mut val, 32, now);
+                w64(&mut val, 40, now);
+                w32(&mut val, 56, 1);
+                w16(&mut val, 80, mode_type | 0o644);
+                attrs::<E>(&mut val, a)?;
+                let mut name_bytes = n.as_bytes().to_vec();
+                name_bytes.push(0);
+                set_xfield(&mut val, 4, 2, Some(name_bytes))?;
+                if let Some(rdev) = rdev {
+                    set_xfield(&mut val, 14, 0, Some(rdev.to_le_bytes().to_vec()))?;
+                }
+                self.insert_sorted(entry(key(id, FS_TYPE_INODE), val));
+                let mut d = vec![0; 18];
+                w64(&mut d, 0, id);
+                w64(&mut d, 8, now);
+                w16(&mut d, 16, dt);
+                self.insert_sorted(entry(drec_key(parent, n, self.hashed), d));
+                self.count::<E>(parent, 1, now)?;
+                Ok(MetadataOutcome {
+                    created: Some(id),
+                    removed_ids: Vec::new(),
+                    freed_data: Vec::new(),
+                    delta_files: 0,
+                    delta_dirs: 0,
+                    delta_symlinks: 0,
+                    delta_others: 1,
                 })
             }
             WriteOperation::Remove {
                 parent,
                 name: n,
                 directory,
+                orphan,
             } => {
                 self.directory::<E>(parent)?;
                 let idx = self
                     .find::<E>(v, parent, n)?
                     .ok_or_else(|| Error::from(ErrorKind::NotFound))?;
+                if orphan && !directory {
+                    self.orphan_at::<E>(idx, now)?;
+                    return Ok(MetadataOutcome {
+                        created: None,
+                        removed_ids: Vec::new(),
+                        freed_data: Vec::new(),
+                        delta_files: 0,
+                        delta_dirs: 0,
+                        delta_symlinks: 0,
+                        delta_others: 0,
+                    });
+                }
                 let removed = self.remove_at::<E>(idx, directory, now)?;
                 Ok(MetadataOutcome {
                     created: None,
-                    removed: Some(removed.id),
+                    removed_ids: removed.removed_ids,
                     freed_data: removed.freed,
                     delta_files: removed.delta_files,
                     delta_dirs: removed.delta_dirs,
                     delta_symlinks: removed.delta_symlinks,
+                    delta_others: removed.delta_others,
                 })
             }
             WriteOperation::Rename {
@@ -667,6 +1049,7 @@ impl Records {
                 to_parent,
                 to,
                 replace,
+                orphan_target,
             } => {
                 self.directory::<E>(from_parent)?;
                 self.directory::<E>(to_parent)?;
@@ -675,7 +1058,7 @@ impl Records {
                     .find::<E>(v, from_parent, from)?
                     .ok_or_else(|| Error::from(ErrorKind::NotFound))?;
                 let id = raw64(&self.entries[src].value, 0);
-                if id <= 3 {
+                if id <= PRIVATE_DIR_ID {
                     return Err(ErrorKind::Busy.into());
                 }
                 let directory = self.inode::<E>(id)?.mode & 0o170000 == 0o040000;
@@ -689,20 +1072,26 @@ impl Records {
                         p = self.inode::<E>(p)?.parent_id;
                     }
                 }
-                let mut removed = None;
+                let mut removed_ids = Vec::new();
                 let mut freed_data = Vec::new();
-                let (mut delta_files, mut delta_dirs, mut delta_symlinks) = (0, 0, 0);
+                let (mut delta_files, mut delta_dirs, mut delta_symlinks, mut delta_others) =
+                    (0, 0, 0, 0);
                 if let Some(dst) = self.find::<E>(v, to_parent, to)? {
                     if dst != src {
                         if !replace {
                             return Err(ErrorKind::AlreadyExists.into());
                         }
-                        let removed_entry = self.remove_at::<E>(dst, directory, now)?;
-                        removed = Some(removed_entry.id);
-                        freed_data = removed_entry.freed;
-                        delta_files = removed_entry.delta_files;
-                        delta_dirs = removed_entry.delta_dirs;
-                        delta_symlinks = removed_entry.delta_symlinks;
+                        if orphan_target && !directory {
+                            self.orphan_at::<E>(dst, now)?;
+                        } else {
+                            let removed_entry = self.remove_at::<E>(dst, directory, now)?;
+                            removed_ids = removed_entry.removed_ids;
+                            freed_data = removed_entry.freed;
+                            delta_files = removed_entry.delta_files;
+                            delta_dirs = removed_entry.delta_dirs;
+                            delta_symlinks = removed_entry.delta_symlinks;
+                            delta_others = removed_entry.delta_others;
+                        }
                     }
                 }
                 let src = self
@@ -733,11 +1122,12 @@ impl Records {
                 }
                 Ok(MetadataOutcome {
                     created: None,
-                    removed,
+                    removed_ids,
                     freed_data,
                     delta_files,
                     delta_dirs,
                     delta_symlinks,
+                    delta_others,
                 })
             }
             WriteOperation::SetAttr { node, attrs: a } => {
@@ -746,11 +1136,101 @@ impl Records {
                 w64(&mut self.entries[idx].value, 32, now);
                 Ok(MetadataOutcome {
                     created: None,
-                    removed: None,
+                    removed_ids: Vec::new(),
                     freed_data: Vec::new(),
                     delta_files: 0,
                     delta_dirs: 0,
                     delta_symlinks: 0,
+                    delta_others: 0,
+                })
+            }
+            WriteOperation::RemoveXattr { node, name: n } => {
+                let (freed_data, removed_ids) = self.remove_xattr_record::<E>(node, n, now)?;
+                Ok(MetadataOutcome {
+                    created: None,
+                    removed_ids,
+                    freed_data,
+                    delta_files: 0,
+                    delta_dirs: 0,
+                    delta_symlinks: 0,
+                    delta_others: 0,
+                })
+            }
+            WriteOperation::PurgeOrphan { id } => {
+                let orphan_name = format!("{id:x}");
+                let Some(idx) = self.find::<E>(v, PRIVATE_DIR_ID, orphan_name.as_bytes())? else {
+                    return Ok(MetadataOutcome {
+                        created: Some(0),
+                        removed_ids: Vec::new(),
+                        freed_data: Vec::new(),
+                        delta_files: 0,
+                        delta_dirs: 0,
+                        delta_symlinks: 0,
+                        delta_others: 0,
+                    });
+                };
+                let removed = self.remove_at::<E>(idx, false, now)?;
+                Ok(MetadataOutcome {
+                    created: Some(1),
+                    removed_ids: removed.removed_ids,
+                    freed_data: removed.freed,
+                    delta_files: removed.delta_files,
+                    delta_dirs: removed.delta_dirs,
+                    delta_symlinks: removed.delta_symlinks,
+                    delta_others: removed.delta_others,
+                })
+            }
+            WriteOperation::PurgeAllOrphans { keep_open } => {
+                if self.inode_index::<E>(PRIVATE_DIR_ID).is_err() {
+                    return Ok(MetadataOutcome {
+                        created: Some(0),
+                        removed_ids: Vec::new(),
+                        freed_data: Vec::new(),
+                        delta_files: 0,
+                        delta_dirs: 0,
+                        delta_symlinks: 0,
+                        delta_others: 0,
+                    });
+                }
+                let range = self.range_for(PRIVATE_DIR_ID, FS_TYPE_DIRECTORY_RECORD);
+                let mut targets = Vec::new();
+                for e in &self.entries[range] {
+                    let id = raw64(&e.value, 0);
+                    if !keep_open.contains(&id) {
+                        targets.push((e.key.clone(), id));
+                    }
+                }
+                let mut removed_ids = Vec::new();
+                let mut freed_data = Vec::new();
+                let (mut df, mut dd, mut ds, mut do_) = (0, 0, 0, 0);
+                let purged = targets.len() as u64;
+                for (drec_key_bytes, id) in targets {
+                    let hashed = self.hashed;
+                    if let Ok(idx) = self
+                        .entries
+                        .binary_search_by(|e| fs_cmp(&e.key, &drec_key_bytes, hashed))
+                    {
+                        let i = self.inode::<E>(id)?;
+                        self.entries.remove(idx);
+                        let (freed, r_ids) = self.remove_object_records::<E>(id)?;
+                        self.count::<E>(PRIVATE_DIR_ID, -1, now)?;
+                        let (f, d, s, o) = Self::mode_deltas(i.mode, -1);
+                        df += f;
+                        dd += d;
+                        ds += s;
+                        do_ += o;
+                        freed_data.extend(freed);
+                        removed_ids.extend(r_ids);
+                    }
+                }
+                Ok(MetadataOutcome {
+                    created: Some(purged),
+                    removed_ids,
+                    freed_data,
+                    delta_files: df,
+                    delta_dirs: dd,
+                    delta_symlinks: ds,
+                    delta_others: do_,
                 })
             }
             _ => Err(ErrorKind::InvalidInput.into()),
@@ -821,20 +1301,21 @@ fn visit_xfields<E>(
         .len()
         .checked_sub(96 + table)
         .ok_or(crate::ApfsError::InputTooSmall)?;
-    if n > 2 || used != data_total {
+    if n > 3 || used != data_total {
         return Err(unsupported("APFS inode extended-field layout"));
     }
     let mut at = 96 + n * 4;
-    let mut seen = 0u16;
+    let mut seen = 0u32;
     for idx in 0..n {
         let h = v
             .get(96 + idx * 4..100 + idx * 4)
             .ok_or(crate::ApfsError::InputTooSmall)?;
         let len = usize::from(u16::from_le_bytes([h[2], h[3]]));
-        if !matches!(h[0], 4 | 8)
+        if !matches!(h[0], 4 | 8 | 14)
             || seen & (1 << h[0]) != 0
             || (h[0] == 8 && (len != 40 || h[1] != 0x20))
             || (h[0] == 4 && h[1] != 2)
+            || (h[0] == 14 && (len != 4 || h[1] != 0))
         {
             return Err(unsupported("APFS inode extended field"));
         }
@@ -1066,6 +1547,7 @@ pub(crate) struct WriteState {
     pub files: u64,
     pub directories: u64,
     pub symlinks: u64,
+    pub others: u64,
     pub desc_start: u32,
     pub desc_len: u32,
     pub desc_next: u32,

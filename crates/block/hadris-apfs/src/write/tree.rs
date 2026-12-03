@@ -27,6 +27,7 @@ const S_IFLNK: u16 = 0o120000;
 const INODE_IS_APFS_PRIVATE: u64 = 1;
 const INO_EXT_TYPE_NAME: u8 = 4;
 const INO_EXT_TYPE_DSTREAM: u8 = 8;
+const INO_EXT_TYPE_RDEV: u8 = 14;
 const XF_DO_NOT_COPY: u8 = 2;
 const XF_SYSTEM_FIELD: u8 = 0x20;
 const MAX_NAME: usize = 255;
@@ -106,6 +107,11 @@ pub(crate) enum Kind {
     Directory(Vec<(String, ApfsNode)>),
     File(Content),
     Symlink(String),
+    Special {
+        mode_type: u16,
+        dt: u16,
+        rdev: Option<u32>,
+    },
 }
 
 impl ApfsNode {
@@ -141,6 +147,44 @@ impl ApfsNode {
     /// to 1024 bytes of UTF-8 without a NUL; the format rejects any other.
     pub fn symlink(target: &str) -> Self {
         Self::new(Kind::Symlink(String::from(target)), 0o755)
+    }
+
+    /// A FIFO, socket, character device, or block device node with mode `0o644`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::InvalidInput`] for non-special file types, when a
+    /// character or block device omits `device` or exceeds `major <= 255` /
+    /// `minor <= 0x00ff_ffff`, or when a FIFO or socket supplies a `device`.
+    pub fn special(
+        kind: hadris_fs::FileType,
+        device: Option<hadris_fs::DeviceNumber>,
+    ) -> Result<Self, ErrorKind> {
+        let (mode_type, dt, rdev) = match kind {
+            hadris_fs::FileType::Fifo if device.is_none() => (0o010000, 1, None),
+            hadris_fs::FileType::Socket if device.is_none() => (0o140000, 12, None),
+            hadris_fs::FileType::CharDevice | hadris_fs::FileType::BlockDevice => {
+                let dev = device.ok_or(ErrorKind::InvalidInput)?;
+                if dev.major() > 0xff || dev.minor() > 0x00ff_ffff {
+                    return Err(ErrorKind::InvalidInput);
+                }
+                let raw = (dev.major() << 24) | dev.minor();
+                if kind == hadris_fs::FileType::CharDevice {
+                    (0o020000, 2, Some(raw))
+                } else {
+                    (0o060000, 6, Some(raw))
+                }
+            }
+            _ => return Err(ErrorKind::InvalidInput),
+        };
+        Ok(Self::new(
+            Kind::Special {
+                mode_type,
+                dt,
+                rdev,
+            },
+            0o644,
+        ))
     }
 
     /// Sets the permission bits, of which only the low twelve are kept.
@@ -285,7 +329,7 @@ pub(crate) fn flatten(root: &ApfsNode, hashed: bool) -> Result<Vec<Flat<'_>>, Er
                     return Err(ErrorKind::InvalidInput);
                 }
             }
-            Kind::File(_) => {}
+            Kind::File(_) | Kind::Special { .. } => {}
         }
     }
     Ok(out)
@@ -313,6 +357,7 @@ struct Inode<'a> {
     time: u64,
     name: Option<&'a str>,
     stream: Option<(u64, u64)>,
+    rdev: Option<u32>,
 }
 
 fn inode_value(inode: &Inode<'_>) -> Vec<u8> {
@@ -347,6 +392,15 @@ fn inode_value(inode: &Inode<'_>) -> Vec<u8> {
         )
         .unwrap_or_else(|_| unreachable!("a data stream fits the inode"));
     }
+    if let Some(rdev) = inode.rdev {
+        set_xfield::<Infallible>(
+            &mut value,
+            INO_EXT_TYPE_RDEV,
+            0,
+            Some(rdev.to_le_bytes().to_vec()),
+        )
+        .unwrap_or_else(|_| unreachable!("an rdev fits the inode"));
+    }
     value
 }
 
@@ -374,6 +428,7 @@ pub(crate) struct Built {
     pub files: u64,
     pub directories: u64,
     pub symlinks: u64,
+    pub others: u64,
     pub next_id: u64,
 }
 
@@ -405,11 +460,12 @@ pub(crate) fn records(flat: &[Flat<'_>], time: u64, hashed: bool) -> Built {
                 time,
                 name: Some("private-dir"),
                 stream: None,
+                rdev: None,
             }),
         ),
     ];
     let mut refs = Vec::new();
-    let (mut files, mut directories, mut symlinks) = (0, 0, 0);
+    let (mut files, mut directories, mut symlinks, mut others) = (0, 0, 0, 0);
     for inode in flat {
         let node = inode.node;
         let mut spec = Inode {
@@ -424,6 +480,7 @@ pub(crate) fn records(flat: &[Flat<'_>], time: u64, hashed: bool) -> Built {
             time,
             name: Some(inode.name),
             stream: None,
+            rdev: None,
         };
         let kind = match &node.kind {
             Kind::Directory(_) => {
@@ -466,6 +523,16 @@ pub(crate) fn records(flat: &[Flat<'_>], time: u64, hashed: bool) -> Built {
                 fs.push(entry(attribute_key, attribute));
                 DT_LNK
             }
+            &Kind::Special {
+                mode_type,
+                dt,
+                rdev,
+            } => {
+                others += 1;
+                spec.mode |= mode_type;
+                spec.rdev = rdev;
+                dt
+            }
         };
         fs.push(entry(key(inode.id, 3), inode_value(&spec)));
         if inode.id != ROOT_DIR_ID {
@@ -489,6 +556,7 @@ pub(crate) fn records(flat: &[Flat<'_>], time: u64, hashed: bool) -> Built {
         files,
         directories,
         symlinks,
+        others,
         next_id,
     }
 }
@@ -502,6 +570,6 @@ pub(crate) fn file_data<'a>(node: &'a ApfsNode, out: &mut Vec<&'a Content>) {
             }
         }
         Kind::File(content) => out.push(content),
-        Kind::Symlink(_) => {}
+        Kind::Symlink(_) | Kind::Special { .. } => {}
     }
 }

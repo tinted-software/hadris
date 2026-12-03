@@ -396,6 +396,7 @@ impl Plan {
         w64(&mut volume, 184, built.files);
         w64(&mut volume, 192, built.directories);
         w64(&mut volume, 200, built.symlinks);
+        w64(&mut volume, 208, built.others);
         w64(&mut volume, 224, volume_blocks);
         volume[240..256].copy_from_slice(&volume_uuid);
         w64(&mut volume, 256, time_ns);
