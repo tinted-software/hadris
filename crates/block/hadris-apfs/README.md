@@ -114,20 +114,25 @@ writable mounts of the same image will overwrite each other's checkpoints).
 
 The supported layout is deliberately narrow: one unencrypted, case-sensitive
 volume with 4096-byte APFS blocks, plain or normalization-hashed directory
-keys, ordinary files (including sparse files), directories, BSD inode flags, and
-embedded symlink targets. Images made by the out-of-tree XNU `tools/mkapfs`
-implementation are supported. Existing snapshots, clones/shared streams, hard
-links, compressed files, encryption/sealing, Fusion, additional extended
-attributes, volume roles or reserves, and active space-manager internal pools,
+keys, ordinary files (including sparse files), directories, symlinks, special
+files (FIFOs, sockets, char/block devices with `rdev`), BSD inode flags, and
+inline or stream-backed extended attributes. Images made by the out-of-tree
+XNU `tools/mkapfs` implementation are supported. Existing snapshots,
+clones/shared streams, hard links, compressed files, encryption/sealing,
+Fusion, volume roles or reserves, and active space-manager internal pools,
 free queues or allocation zones are rejected before writing. This is not a
 general macOS-volume writer.
 
-Supported mutations are `create`, `mkdir`, `write` (with sparse growth),
-`truncate`, `unlink`, `rmdir`, `rename`, and `setattr` for permissions,
-owner and supported timestamps. `MountOptions::with_clock` supplies timestamps
-for mutations. `fsync`, `sync` and writable unmount flush the device. Removing
-the last name of an open node fails with `Busy`. New names must be valid UTF-8
-and no longer than 255 bytes.
+Supported mutations are `create`, `mkdir`, `symlink`, `mknod`, `write` (with
+sparse growth), `truncate`, `unlink`, `rmdir`, `rename`, `setattr` for
+permissions, owner and supported timestamps, and `set_xattr`/`remove_xattr`
+(inline and stream-backed). `MountOptions::with_clock` supplies timestamps for
+mutations. `fsync`, `sync` and writable unmount flush the device. By default,
+removing the last name of an open node fails with `Busy` to match the shared
+`FileSystem` contract; call `ApfsFs::set_orphan_on_unlink(true)` to move
+unlinked open files into APFS's `private-dir` (`id = 3`) and purge them on
+last `close` (or via `ApfsFs::purge_orphans` after a crash). New names must be
+valid UTF-8 and no longer than 255 bytes.
 
 Each mutation caches validated container/volume state at mount time, copies
 changed data blocks (avoiding read-modify-write for full-block overwrites) and

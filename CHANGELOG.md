@@ -44,8 +44,11 @@ Each published package owns its version and may be released independently.
 
 - **hadris-apfs:** The opt-in `write` feature adds `ApfsFs::mount_writable`
   and `mount_volume_writable` for experimental existing-volume writes:
-  create, mkdir, write/grow, truncate, unlink, rmdir, rename, inode attribute
-  changes, fsync and sync. Ordinary mounts remain read-only. The writer
+  create, mkdir, symlink, mknod (FIFO, socket, char/block devices with `rdev`),
+  write/grow (including sparse files), truncate, unlink, rmdir, rename, inode
+  attribute changes, inline and stream-backed `set_xattr`/`remove_xattr`,
+  optional `private-dir` orphan-on-unlink (`set_orphan_on_unlink` /
+  `purge_orphans`), fsync and sync. Ordinary mounts remain read-only. The writer
   accepts a restricted 4096-byte, single-volume, unencrypted case-sensitive
   layout, including images made by the out-of-tree `mkapfs` implementation.
   Changed data and metadata are copied to free blocks; checkpoint maps and
