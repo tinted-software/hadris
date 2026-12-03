@@ -23,12 +23,20 @@ pub const FS_TYPE_DIRECTORY_RECORD: u8 = 9;
 
 /// Bits of a directory entry's flags that hold its file type.
 pub const DREC_TYPE_MASK: u16 = 0x000f;
+/// Directory entry file type for a FIFO (named pipe).
+pub const DT_FIFO: u16 = 1;
+/// Directory entry file type for a character device.
+pub const DT_CHR: u16 = 2;
 /// Directory entry file type for a directory.
 pub const DT_DIR: u16 = 4;
+/// Directory entry file type for a block device.
+pub const DT_BLK: u16 = 6;
 /// Directory entry file type for a regular file.
 pub const DT_REG: u16 = 8;
 /// Directory entry file type for a symbolic link.
 pub const DT_LNK: u16 = 10;
+/// Directory entry file type for a socket.
+pub const DT_SOCK: u16 = 12;
 
 /// Common filesystem-tree key header (`j_key_t`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -215,6 +223,9 @@ pub struct InodeRecord {
     /// Exact data-stream size in bytes from the inode's `INO_EXT_TYPE_DSTREAM`
     /// extended field, when present.
     pub data_stream_size: Option<u64>,
+    /// Raw device identifier (`dev_t`) from the inode's `INO_EXT_TYPE_RDEV`
+    /// extended field, when present on character or block device nodes.
+    pub device_id: Option<u32>,
 }
 
 impl InodeRecord {
@@ -229,6 +240,7 @@ impl InodeRecord {
         if header.record_type != FS_TYPE_INODE {
             return Err(crate::ApfsError::InvalidValue("inode record key type"));
         }
+        let (data_stream_size, device_id) = parse_inode_extended_fields(value)?;
         Ok(Self {
             id: header.id,
             parent_id: le_u64(value, 0)?,
@@ -243,7 +255,8 @@ impl InodeRecord {
             group: crate::types::le_u32(value, 76)?,
             mode: u16::from_le_bytes(crate::types::take(value, 80)?),
             uncompressed_size: le_u64(value, 84)?,
-            data_stream_size: parse_inode_data_stream_size(value)?,
+            data_stream_size,
+            device_id,
         })
     }
 
@@ -258,20 +271,19 @@ pub const UF_COMPRESSED: u32 = 0x20;
 
 /// Extended field type for an inode's data-stream (`INO_EXT_TYPE_DSTREAM`).
 const INODE_EXT_TYPE_DATA_STREAM: u8 = 8;
+/// Extended field type for a device node's raw device identifier (`INO_EXT_TYPE_RDEV`).
+const INODE_EXT_TYPE_RDEV: u8 = 14;
 /// Fixed-size prefix of `j_inode_val_t` before the extended-fields blob.
 const INODE_FIXED_VALUE_SIZE: usize = 92;
 
-/// Parses the `size` field of an inode's `j_dstream_t` extended field, if
-/// the inode records one. Returns `None` when the inode has no extended
-/// fields, and fails when the field table or the data a field points at is
-/// truncated, so a damaged inode is reported rather than sized by its
-/// extents.
-fn parse_inode_data_stream_size(value: &[u8]) -> crate::Result<Option<u64>> {
+/// Parses the `j_dstream_t` size and `INO_EXT_TYPE_RDEV` device identifier from
+/// an inode's extended fields, when present.
+fn parse_inode_extended_fields(value: &[u8]) -> crate::Result<(Option<u64>, Option<u32>)> {
     let Some(blob) = value
         .get(INODE_FIXED_VALUE_SIZE..)
         .filter(|blob| !blob.is_empty())
     else {
-        return Ok(None);
+        return Ok((None, None));
     };
     let count = usize::from(u16::from_le_bytes(crate::types::take(blob, 0)?));
     let fields = blob.get(4..).ok_or(crate::ApfsError::InputTooSmall)?;
@@ -279,6 +291,8 @@ fn parse_inode_data_stream_size(value: &[u8]) -> crate::Result<Option<u64>> {
     let mut data_offset = count
         .checked_mul(4)
         .ok_or(crate::ApfsError::AddressOverflow)?;
+    let mut stream_size = None;
+    let mut device_id = None;
     for _ in 0..count {
         let entry = fields
             .get(field_offset..field_offset + 4)
@@ -293,7 +307,9 @@ fn parse_inode_data_stream_size(value: &[u8]) -> crate::Result<Option<u64>> {
             .get(data_offset..end)
             .ok_or(crate::ApfsError::InputTooSmall)?;
         if field_type == INODE_EXT_TYPE_DATA_STREAM {
-            return Ok(Some(le_u64(data, 0)?));
+            stream_size = Some(le_u64(data, 0)?);
+        } else if field_type == INODE_EXT_TYPE_RDEV {
+            device_id = Some(crate::types::le_u32(data, 0)?);
         }
         data_offset = end;
         let remainder = size_bytes % 8;
@@ -301,7 +317,7 @@ fn parse_inode_data_stream_size(value: &[u8]) -> crate::Result<Option<u64>> {
             data_offset += 8 - remainder;
         }
     }
-    Ok(None)
+    Ok((stream_size, device_id))
 }
 
 /// Parsed file extent record.
@@ -387,9 +403,10 @@ pub fn stream_size(inode: &InodeRecord, extents: &[FileExtentRecord]) -> u64 {
 
 /// Name of the extended attribute that holds a symlink's target.
 pub const SYMLINK_XATTR_NAME: &str = "com.apple.fs.symlink";
+/// Extended attribute flag: the data is stored in a separate data stream.
+pub const XATTR_DATA_STREAM: u16 = 0x1;
 /// Extended attribute flag: the data is stored inline in the record.
 pub const XATTR_DATA_EMBEDDED: u16 = 0x2;
-const XATTR_DATA_STREAM: u16 = 0x1;
 
 /// Parsed extended attribute record (`j_xattr_key_t` and `j_xattr_val_t`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -808,6 +825,7 @@ mod tests {
             change_time_ns: 0,
             access_time_ns: 0,
             data_stream_size: None,
+            device_id: None,
         };
         let extents = [FileExtentRecord {
             id: 16,
